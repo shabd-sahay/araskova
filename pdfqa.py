@@ -5,6 +5,8 @@ Works in two steps. BM25 finds the chunks of the PDF that best match the
 question (retriever), then a small extractive QA model picks the exact span
 of text that answers it (reader). Everything runs locally on the CPU.
 
+Works with English and Malayalam PDFs.
+
     python pdfqa.py paper.pdf "What dataset was used?"
     python pdfqa.py paper.pdf          (interactive)
 """
@@ -12,7 +14,10 @@ of text that answers it (reader). Everything runs locally on the CPU.
 import argparse
 import math
 import re
+import shutil
+import subprocess
 import sys
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 
@@ -20,7 +25,8 @@ from pypdf import PdfReader
 
 
 NOT_FOUND = "I couldn't find an answer to that in the document."
-DEFAULT_MODEL = "deepset/roberta-base-squad2"
+NOT_FOUND_ML = "ഈ ചോദ്യത്തിനുള്ള ഉത്തരം ഡോക്യുമെന്റിൽ കണ്ടെത്താനായില്ല."
+DEFAULT_MODEL = "deepset/xlm-roberta-base-squad2"
 
 STOPWORDS = set("""
 a an and are as at be been but by can could did do does for from had has have how
@@ -29,8 +35,18 @@ there these they this those to was we were what when where which while who whom 
 will with would you your about also not no
 """.split())
 
-SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9(\"'])")
-WORD = re.compile(r"[a-z0-9]+")
+# common Malayalam question and filler words
+STOPWORDS_ML = set("""
+എന്ത് എന്താണ് എന്തൊക്കെ ഏത് ഏതാണ് ഏതൊക്കെ ആര് ആരാണ് എവിടെ എവിടെയാണ് എപ്പോൾ
+എപ്പോഴാണ് എത്ര എങ്ങനെ എന്തുകൊണ്ട് ആണ് ഒരു ഈ ആ ഉണ്ട് ആയിരുന്നു
+""".split())
+
+MALAYALAM = "ഀ-ൿ"
+SENTENCE_END = re.compile(rf"(?<=[.!?])\s+(?=[A-Z0-9(\"'{MALAYALAM}])")
+# \w alone would split Malayalam words at vowel signs, so the block is listed
+# explicitly. U+200C/U+200D (zero width joiners) show up inside some words.
+WORD = re.compile(rf"[\w{MALAYALAM}‌‍]+")
+IS_MALAYALAM = re.compile(rf"[{MALAYALAM}]")
 
 
 @dataclass
@@ -47,9 +63,33 @@ def normalise_line(line):
     return re.sub(r"\d+", "#", line.strip().lower())
 
 
-def read_pages(path):
+def extract_text(path):
+    # pypdf gets Malayalam wrong on many PDFs. It returns glyphs in the order
+    # they're drawn, so vowel signs like "േ" end up before their consonant and
+    # some conjuncts disappear. Poppler's pdftotext handles this properly, so
+    # use it when it's installed and fall back to pypdf otherwise.
+    if shutil.which("pdftotext"):
+        result = subprocess.run(["pdftotext", "-enc", "UTF-8", path, "-"],
+                                capture_output=True, text=True)
+        if result.returncode == 0:
+            pages = result.stdout.split("\f")   # form feed between pages
+            if pages and not pages[-1].strip():
+                pages = pages[:-1]
+            return pages, "pdftotext"
+
     reader = PdfReader(path)
-    raw_pages = [page.extract_text() or "" for page in reader.pages]
+    return [page.extract_text() or "" for page in reader.pages], "pypdf"
+
+
+def read_pages(path):
+    raw_pages, extractor = extract_text(path)
+    # NFKC turns ligatures like "ﬃ" back into plain letters
+    raw_pages = [unicodedata.normalize("NFKC", text) for text in raw_pages]
+
+    if extractor == "pypdf" and any(IS_MALAYALAM.search(t) for t in raw_pages):
+        print("Warning: Malayalam text found but pdftotext isn't installed. "
+              "The extracted text may be garbled. Install poppler-utils for better results.",
+              file=sys.stderr)
 
     # Headers and footers show up on almost every page and just add noise to
     # the index. Anything that repeats on more than half the pages gets dropped.
@@ -109,8 +149,27 @@ def stem(word):
     return word
 
 
+def malayalam_grams(word, n=3):
+    # Malayalam adds case endings straight onto the word: കേരളം, കേരളത്തിൽ,
+    # കേരളത്തിന്റെ are all "Kerala". Matching whole words would treat them as
+    # different terms, so Malayalam words are indexed as overlapping 3-character
+    # pieces instead. Forms of the same word share most of their pieces.
+    word = f"<{word}>"
+    if len(word) <= n:
+        return [word]
+    return [word[i:i + n] for i in range(len(word) - n + 1)]
+
+
 def tokenize(text):
-    return [stem(w) for w in WORD.findall(text.lower()) if w not in STOPWORDS]
+    tokens = []
+    for word in WORD.findall(text.lower()):
+        if word in STOPWORDS or word in STOPWORDS_ML:
+            continue
+        if IS_MALAYALAM.search(word):
+            tokens.extend(malayalam_grams(word))
+        else:
+            tokens.append(stem(word))
+    return tokens
 
 
 class BM25:
@@ -231,7 +290,8 @@ class Reader:
                         chunk = chunks[window_to_chunk[w].item()]
                         char_start = offsets[w][s][0].item()
                         char_end = offsets[w][e][1].item()
-                        best = Answer(chunk.text[char_start:char_end].strip(),
+                        text = chunk.text[char_start:char_end].strip(" .,;:-")
+                        best = Answer(text,
                                       chunk, char_start, char_end, score)
         return best
 
@@ -249,6 +309,11 @@ def sentence_around(text, start, end):
     return sentence
 
 
+def not_found(question):
+    # reply in the same language as the question
+    return NOT_FOUND_ML if IS_MALAYALAM.search(question) else NOT_FOUND
+
+
 def pick_sentences(question, hits, how_many=3):
     # Fallback that needs no model. Picks the sentences from the retrieved
     # chunks that share the most words with the question. Fine for "where does
@@ -262,7 +327,7 @@ def pick_sentences(question, hits, how_many=3):
                 candidates.append((overlap, -rank, sent.strip(), chunk.page))
 
     if not candidates:
-        return NOT_FOUND
+        return not_found(question)
 
     candidates.sort(reverse=True)
     lines = []
@@ -293,13 +358,13 @@ def answer(index, reader, question, k, min_score, show_context):
 
     if not hits:
         # no chunk shares a single word with the question
-        output.append(NOT_FOUND)
+        output.append(not_found(question))
     elif reader is None:
         output.append(pick_sentences(question, hits))
     else:
         best = reader.find_answer(question, [chunk for chunk, _ in hits])
         if best is None or best.score <= min_score or not best.text:
-            output.append(NOT_FOUND)
+            output.append(not_found(question))
         else:
             output.append(f"Answer: {best.text}  [p. {best.chunk.page}]")
             output.append(f"From:   \"{sentence_around(best.chunk.text, best.start, best.end)}\"")
